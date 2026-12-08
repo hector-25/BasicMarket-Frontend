@@ -5,6 +5,8 @@ import 'package:material_ui/material_ui.dart';
 import 'package:basicmarket/api_client.dart';
 import 'package:basicmarket/debug_trace.dart';
 import 'package:basicmarket/screens/login_screen.dart';
+import 'package:basicmarket/theme.dart';
+import 'package:basicmarket/widgets/brand_widgets.dart';
 import 'package:basicmarket/screens/cart_screen.dart';
 import 'package:basicmarket/screens/orders_screen.dart';
 
@@ -17,7 +19,8 @@ void main() {
       json(200, {'items': [
         {'productoId': '1', 'nombre': 'Arroz', 'cantidad': 1,
          'precioCentavos': '160', 'subtotalCentavos': '160', 'stockDisponible': 5},
-      ], 'subtotalCentavos': '160'}),
+       ], 'subtotalCentavos': '160'}),
+      json(200, {'items': []}),
       json(201, {'pedido': {
         'id': '11111111-1111-4111-8111-111111111111', 'estado': 'pendiente_confirmacion',
         'modalidad': 'retiro', 'totalCentavos': '160', 'creadoEn': '2026-01-01T00:00:00.000Z',
@@ -27,8 +30,11 @@ void main() {
     await api.login('cliente@example.com', 'secreto123');
     await tester.pumpWidget(MaterialApp(home: CartScreen(api: api)));
     await tester.pumpAndSettle();
-    await tester.ensureVisible(find.text('Pago: efectivo. El pedido no se cobra en la aplicación.'));
-    expect(find.text('Pago: efectivo. El pedido no se cobra en la aplicación.'), findsOneWidget);
+    await tester.pump(const Duration(milliseconds: 500));
+    await tester.pump();
+    await tester.ensureVisible(find.text('Efectivo'));
+    expect(find.text('El pedido no se cobra en la aplicación.'), findsOneWidget);
+    expect(find.textContaining('Transferencia'), findsNothing);
     expect(find.textContaining('PayPhone'), findsNothing);
     expect(find.textContaining('tarjeta', findRichText: true), findsNothing);
     expect(transport.calls.map((call) => call.url.path), isNot(contains('/api/pagos')));
@@ -36,7 +42,9 @@ void main() {
     await tester.tap(find.text('Confirmar pedido'));
     await tester.pump();
     await tester.pump(const Duration(seconds: 1));
-    expect(jsonDecode(transport.calls.last.body!)['metodoPago'], 'efectivo');
+    final orderCall = transport.calls.firstWhere((call) => call.method == 'POST' && call.url.path == '/api/pedidos');
+    expect(jsonDecode(orderCall.body!)['metodoPago'], 'efectivo');
+    expect(transport.calls.where((call) => call.url.path.contains('cotizaciones')), isEmpty);
     expect(transport.calls.where((call) => call.url.path.startsWith('/api/pagos')), isEmpty);
     expect(find.text('Pedido registrado'), findsOneWidget);
   });
@@ -58,8 +66,12 @@ void main() {
     final api = ApiClient(baseUrl: Uri.parse('http://127.0.0.1:4000'), transport: transport);
     await tester.pumpWidget(MaterialApp(home: OrdersScreen(api: api)));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Pedido 11111111'));
+    await tester.tap(find.text('Pedido 11111111…'));
     await tester.pumpAndSettle();
+
+    await tester.tap(find.text('Referencia completa'));
+    await tester.pumpAndSettle();
+    expect(find.text(id), findsOneWidget);
 
     expect(find.text('Este pedido ya tiene un cobro registrado y no se puede cancelar.'), findsOneWidget);
     expect(find.text('Pago en efectivo confirmado: efectivo recibido en tienda'), findsOneWidget);
@@ -81,9 +93,9 @@ void main() {
     expect(signedIn, isNull);
   });
 
-  testWidgets('rechaza cuentas que no son de cliente y cierra la sesión', (tester) async {
+  testWidgets('rechaza roles no admitidos y cierra la sesión', (tester) async {
     final transport = FakeTransport([
-      json(200, {'usuario': {'id': '5', 'rol': 'cajero'}}, cookies: loginCookies),
+      json(200, {'usuario': {'id': '5', 'rol': 'administrador'}}, cookies: loginCookies),
       const ApiResponse(status: 204, body: ''),
     ]);
     final api = ApiClient(baseUrl: Uri.parse('http://127.0.0.1:4000'), transport: transport);
@@ -95,10 +107,38 @@ void main() {
     await tester.tap(find.text('Entrar'));
     await tester.pumpAndSettle();
 
-    expect(find.text('Esta aplicación es para clientes de BasicMarket.'), findsOneWidget);
+    expect(find.text('Esta cuenta no tiene acceso a esta aplicación.'), findsOneWidget);
     expect(signedIn, isNull);
     expect(transport.calls.map((call) => call.url.path), contains('/api/auth/logout'));
     expect(api.hasSession, isFalse);
+  });
+
+  testWidgets('permite iniciar sesión al repartidor', (tester) async {
+    final transport = FakeTransport([json(200, {'usuario': {'id': '5', 'rol': 'repartidor'}}, cookies: loginCookies)]);
+    final api = ApiClient(transport: transport);
+    SessionUser? signedIn;
+    await tester.pumpWidget(MaterialApp(home: LoginScreen(api: api, onSignedIn: (user) => signedIn = user)));
+
+    await tester.enterText(find.byKey(const Key('correo')), 'repartidor@example.com');
+    await tester.enterText(find.byKey(const Key('contrasena')), 'secreto123');
+    await tester.tap(find.text('Entrar'));
+    await tester.pumpAndSettle();
+
+    expect(signedIn?.rol, 'repartidor');
+    expect(transport.calls.map((call) => call.url.path), isNot(contains('/api/auth/logout')));
+  });
+
+  testWidgets('permite iniciar sesión al cajero', (tester) async {
+    final transport = FakeTransport([json(200, {'usuario': {'id': '5', 'rol': 'cajero'}}, cookies: loginCookies)]);
+    final api = ApiClient(transport: transport);
+    SessionUser? signedIn;
+    await tester.pumpWidget(MaterialApp(home: LoginScreen(api: api, onSignedIn: (user) => signedIn = user)));
+    await tester.enterText(find.byKey(const Key('correo')), 'cajero@example.com');
+    await tester.enterText(find.byKey(const Key('contrasena')), 'secreto123');
+    await tester.tap(find.text('Entrar'));
+    await tester.pumpAndSettle();
+    expect(signedIn?.rol, 'cajero');
+    expect(transport.calls.map((call) => call.url.path), isNot(contains('/api/auth/logout')));
   });
 
   testWidgets('el rechazo 401 registra el estado sin datos de la cuenta', (tester) async {
@@ -145,6 +185,36 @@ void main() {
     expect(campo().obscureText, isTrue);
     expect(campo().controller?.text, 'clave visible 01');
     expect(transport.calls, isEmpty);
+  });
+
+  testWidgets('el acceso muestra la identidad, la ayuda y la recuperación', (tester) async {
+    final api = ApiClient(baseUrl: Uri.parse('http://127.0.0.1:4000'), transport: FakeTransport([]));
+    await tester.pumpWidget(MaterialApp(theme: buildTheme(), home: LoginScreen(api: api, onSignedIn: (_) {})));
+    await tester.pump();
+
+    expect(find.text('Bienvenido de nuevo'), findsOneWidget);
+    expect(find.byKey(const Key('abrir-recuperacion')), findsOneWidget);
+    expect(find.textContaining('Recupera tu contraseña desde este acceso'), findsOneWidget);
+    expect(find.textContaining('El registro público no está disponible'), findsNothing);
+    expect(find.text('Acceso para clientes, cajeros y repartidores.'), findsOneWidget);
+    expect(find.text('Entrar'), findsOneWidget);
+    expect(find.byType(BrandLogo), findsOneWidget);
+  });
+
+  testWidgets('el acceso no desborda en pantalla pequeña con el teclado abierto', (tester) async {
+    tester.view.physicalSize = const Size(360, 640);
+    tester.view.devicePixelRatio = 1;
+    // Simula el teclado en pantalla ocupando casi la mitad inferior.
+    tester.view.viewInsets = const FakeViewPadding(bottom: 300);
+    addTearDown(tester.view.reset);
+
+    final api = ApiClient(baseUrl: Uri.parse('http://127.0.0.1:4000'), transport: FakeTransport([]));
+    await tester.pumpWidget(MaterialApp(theme: buildTheme(), home: LoginScreen(api: api, onSignedIn: (_) {})));
+    await tester.pump();
+
+    expect(tester.takeException(), isNull);
+    expect(find.byKey(const Key('correo')), findsOneWidget);
+    expect(find.byKey(const Key('contrasena')), findsOneWidget);
   });
 
   test('el cliente conserva el formato de importes en centavos', () {

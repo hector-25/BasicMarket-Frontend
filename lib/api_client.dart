@@ -60,11 +60,20 @@ class ApiException implements Exception {
 }
 
 class Product {
-  const Product({required this.id, required this.nombre, required this.precio, required this.stockDisponible});
+  const Product({required this.id, required this.nombre, required this.precio, required this.stockDisponible,
+    this.categoria, this.categoriaId, this.imagenUrl, this.descripcion});
   final String id;
   final String nombre;
   final String precio;
   final int stockDisponible;
+
+  /// Campos que el catálogo ya entrega y que la app usa para agrupar y mostrar
+  /// la imagen registrada. Son opcionales: si faltan, la interfaz no inventa
+  /// categorías ni imágenes.
+  final String? categoria;
+  final String? categoriaId;
+  final String? imagenUrl;
+  final String? descripcion;
 }
 
 class CartLine {
@@ -73,7 +82,7 @@ class CartLine {
   final String productoId;
   final String nombre;
   final int cantidad;
-  final String precioCentavos;
+  final String? precioCentavos;
   final String subtotalCentavos;
   final int stockDisponible;
 }
@@ -83,6 +92,14 @@ class Cart {
   final List<CartLine> items;
   final String subtotalCentavos;
   bool get isEmpty => items.isEmpty;
+}
+
+class Cotizacion {
+  const Cotizacion({required this.id, required this.estado, required this.vigenteHasta,
+    required this.subtotal, required this.descuento, required this.tarifa, required this.total});
+  final String id, estado, subtotal, descuento, tarifa, total;
+  final DateTime vigenteHasta;
+  bool get vigente => estado == 'emitida' && DateTime.now().isBefore(vigenteHasta);
 }
 
 class OrderItem {
@@ -95,7 +112,7 @@ class OrderItem {
 class Order {
   const Order({required this.id, required this.estado, required this.modalidad, required this.totalCentavos,
     required this.creadoEn, this.items = const [], this.direccion, this.historial = const [], this.pendingReservation = false,
-    this.cobroProtegido = false});
+    this.cobroProtegido = false, this.clienteId, this.repartidorId});
   final String id;
   final String estado;
   final String modalidad;
@@ -104,6 +121,12 @@ class Order {
   final List<OrderItem> items;
   final String? direccion;
   final List<String> historial;
+
+  /// Identidad visible solo para personal autorizado; el cliente no la recibe.
+  final String? clienteId;
+
+  /// Repartidor actual del pedido, cuando el servidor lo expone.
+  final String? repartidorId;
 
   /// Verdadero si el servidor no pudo confirmar la reserva de inventario.
   /// No significa que el pedido haya fallado ni que esté pagado.
@@ -125,6 +148,19 @@ class SessionUser {
   const SessionUser({required this.id, required this.rol});
   final String id;
   final String rol;
+}
+
+/// Notificación persistida por el servicio de Notificaciones. `estado` distingue
+/// `simulada` (outbox local) de un envío real futuro; la interfaz lo muestra.
+class AppNotification {
+  const AppNotification({required this.evento, required this.canal, required this.estado,
+    required this.asunto, required this.mensaje, required this.creadaEn});
+  final String evento;
+  final String canal;
+  final String estado;
+  final String asunto;
+  final String mensaje;
+  final String creadaEn;
 }
 
 /// Cliente del API Gateway. Nunca habla con MySQL ni con los microservicios:
@@ -168,7 +204,7 @@ class ApiClient {
         '${hex.substring(16, 20)}-${hex.substring(20)}';
   }
 
-  Future<Map<String, dynamic>> request(String method, String path, {Object? body}) async {
+  Future<Map<String, dynamic>> request(String method, String path, {Object? body, int? expectedStatus, bool storeCookies = true}) async {
     final mutation = method != 'GET';
     final headers = <String, String>{'accept': 'application/json'};
     if (_cookies.isNotEmpty) {
@@ -225,7 +261,7 @@ class ApiClient {
       'ms': clock.elapsedMilliseconds, 'setCookies': response.setCookies.length,
     });
     try {
-      _store(response.setCookies);
+      if (storeCookies) _store(response.setCookies);
     } catch (error) {
       DebugTrace.log('cookies_error', {'excepcion': error.runtimeType.toString()});
       throw const ApiException('No se pudo guardar la sesión.');
@@ -244,6 +280,9 @@ class ApiClient {
         }
       }
       throw ApiException(message, status: response.status, code: code);
+    }
+    if (expectedStatus != null && response.status != expectedStatus) {
+      throw ApiException('Respuesta inesperada del servidor.', status: response.status);
     }
     if (response.body.isEmpty) return const {};
     late final Object? decoded;
@@ -293,6 +332,16 @@ class ApiClient {
     }
   }
 
+  Future<void> register({required String nombre, required String apellido, required String correo, required String telefono, required String contrasena}) async {
+    final data = await request('POST', '/api/auth/register', expectedStatus: 201, storeCookies: false, body: {
+      'nombre': nombre, 'apellido': apellido, 'correo': correo,
+      'telefono': telefono, 'contrasena': contrasena,
+    });
+    if (data['mensaje'] != 'Registro recibido. Puedes intentar iniciar sesión.') {
+      throw const ApiException('Respuesta inesperada del servidor.');
+    }
+  }
+
   Future<SessionUser> login(String correo, String contrasena) async {
     final data = await request('POST', '/api/auth/login', body: {'correo': correo, 'contrasena': contrasena});
     final user = data['usuario'];
@@ -329,6 +378,34 @@ class ApiClient {
     }
   }
 
+  /// Recuperación de contraseña (etapa 4.3). El servidor responde siempre de
+  /// forma genérica: la app nunca revela si la cuenta existe ni recibe datos
+  /// de la cuenta. No se guardan cookies de esta petición: no crea sesión.
+  Future<void> requestPasswordRecovery(String correo) async {
+    await request('POST', '/api/auth/password-recovery/request',
+        expectedStatus: 202, storeCookies: false, body: {'correo': correo});
+  }
+
+  Future<void> confirmPasswordRecovery({required String correo, required String codigo, required String contrasena}) async {
+    await request('POST', '/api/auth/password-recovery/confirm', expectedStatus: 200, storeCookies: false,
+        body: {'correo': correo, 'codigo': codigo, 'contrasena': contrasena});
+  }
+
+  /// Estado voluntario de verificación del correo de la sesión actual. Exige
+  /// sesión: el 401 se informa con el mismo [ApiException] de [request].
+  Future<bool> verificationStatus() async {
+    final data = await request('GET', '/api/auth/email-verifications/status', expectedStatus: 200);
+    final verificado = data['verificado'];
+    if (verificado is! bool) throw const ApiException('Respuesta inesperada del servidor.');
+    return verificado;
+  }
+
+  Future<void> requestEmailVerification() =>
+      request('POST', '/api/auth/email-verifications/resend', expectedStatus: 202);
+
+  Future<void> confirmEmailVerification(String codigo) =>
+      request('POST', '/api/auth/email-verifications/confirm', expectedStatus: 200, body: {'codigo': codigo});
+
   Future<List<Product>> products() async {
     final data = await request('GET', '/api/catalogo/productos');
     final items = data['items'];
@@ -338,6 +415,11 @@ class ApiClient {
       nombre: item['nombre'] as String? ?? 'Producto',
       precio: item['precio'] as String? ?? '0.00',
       stockDisponible: item['stockDisponible'] as int? ?? 0,
+      // Se aceptan solo cadenas; un campo ausente o de otro tipo se ignora.
+      categoria: item['categoria'] is String ? item['categoria'] as String : null,
+      categoriaId: item['categoriaId'] is String ? item['categoriaId'] as String : null,
+      imagenUrl: item['imagenUrl'] is String ? item['imagenUrl'] as String : null,
+      descripcion: item['descripcion'] is String ? item['descripcion'] as String : null,
     )).toList();
   }
 
@@ -351,12 +433,21 @@ class ApiClient {
         productoId: item['productoId'] as String,
         nombre: item['nombre'] as String? ?? 'Producto',
         cantidad: item['cantidad'] as int? ?? 0,
-        // El carrito entrega centavos enteros; el catálogo entrega precio decimal.
-        precioCentavos: item['precioCentavos'] as String? ?? '0',
+        precioCentavos: _cartPrice(item),
         subtotalCentavos: item['subtotalCentavos'] as String? ?? '0',
         stockDisponible: item['stockDisponible'] as int? ?? 0,
       )).toList(),
     );
+  }
+
+  static String? _cartPrice(Map<String, dynamic> item) {
+    final cents = item['precioCentavos'];
+    if (cents is String && RegExp(r'^\d+$').hasMatch(cents)) return cents;
+    final price = item['precio'];
+    if (price is! String) return null;
+    final match = RegExp(r'^(\d+)\.(\d{2})$').firstMatch(price);
+    if (match == null) return null;
+    return (BigInt.parse(match[1]!) * BigInt.from(100) + BigInt.parse(match[2]!)).toString();
   }
 
   Future<void> addToCart(String productoId, int cantidad) =>
@@ -371,6 +462,33 @@ class ApiClient {
 
   Future<Map<String, dynamic>> previewCoupon(String codigo) =>
       request('POST', '/api/pedidos/carrito/cupon', body: {'codigo': codigo});
+
+  Future<Cotizacion> cotizar({required String modalidad, String? direccion, String? cupon}) async {
+    final data = await request('POST', '/api/pedidos/cotizaciones', body: {
+      'modalidad': modalidad, 'direccion': direccion, 'metodoPago': 'efectivo', 'cupon': cupon,
+    });
+    final quote = data['cotizacion'];
+    if (quote is! Map<String, dynamic>) throw const ApiException('Cotización no disponible.');
+    final id = quote['id'];
+    final estado = quote['estado'];
+    final expiry = quote['vigenteHasta'];
+    final amounts = ['subtotalCentavos', 'descuentoCentavos', 'tarifaCentavos', 'totalCentavos'];
+    if (id is! String || id.isEmpty || estado is! String || expiry is! String ||
+        DateTime.tryParse(expiry) == null || amounts.any((key) =>
+          quote[key] is! String || !RegExp(r'^\d+$').hasMatch(quote[key] as String))) {
+      throw const ApiException('Cotización no disponible.');
+    }
+    return Cotizacion(id: id, estado: estado, vigenteHasta: DateTime.parse(expiry),
+      subtotal: quote['subtotalCentavos'] as String, descuento: quote['descuentoCentavos'] as String,
+      tarifa: quote['tarifaCentavos'] as String, total: quote['totalCentavos'] as String);
+  }
+
+  Future<Order> aprobarCotizacion(String id, String clave) async {
+    await request('POST', '/api/pedidos/cotizaciones/${Uri.encodeComponent(id)}/aprobar', body: {'clave': clave});
+    // El contrato de éxito aún no está definido: una respuesta 2xx no demuestra
+    // por sí sola qué pedido se creó ni permite liberar el bloqueo.
+    throw const ApiException('Resultado de aprobación no verificable.');
+  }
 
   /// El servidor valida precios, stock y método; la interfaz mantiene la
   /// transferencia cerrada hasta verificar la integración completa.
@@ -398,8 +516,38 @@ class ApiClient {
       id: item['id'] as String,
       estado: item['estado'] as String? ?? '',
       modalidad: item['modalidad'] as String? ?? '',
-      totalCentavos: item['totalCentavos'] as String? ?? '0',
+      totalCentavos: item['totalCentavos'] as String? ?? '',
       creadoEn: item['creadoEn'] as String? ?? '',
+      direccion: item['direccion'] as String?,
+      clienteId: item['clienteId'] as String?,
+      repartidorId: item['repartidorId'] as String?,
+    )).toList();
+  }
+
+  /// Acciones del repartidor. El servidor comprueba la asignación y el rol en
+  /// cada llamada; la interfaz no decide la autorización.
+  Future<Order> repartidorAction(String id, String accion, {String motivo = 'actualizacion_repartidor'}) async {
+    if (!const {'reparto', 'entregar'}.contains(accion)) {
+      throw const ApiException('Acción no disponible.');
+    }
+    final data = await request('POST', '/api/pedidos/$id/estado', body: {'accion': accion, 'motivo': motivo});
+    final order = data['pedido'];
+    if (order is! Map<String, dynamic>) throw const ApiException('Pedido no disponible.');
+    return _order(order);
+  }
+
+  /// Historial propio del cliente. El servicio filtra por su sesión.
+  Future<List<AppNotification>> notifications() async {
+    final data = await request('GET', '/api/notificaciones');
+    final items = data['items'];
+    if (items is! List) throw const ApiException('Notificaciones no disponibles.');
+    return items.whereType<Map<String, dynamic>>().map((item) => AppNotification(
+      evento: item['evento'] as String? ?? '',
+      canal: item['canal'] as String? ?? '',
+      estado: item['estado'] as String? ?? '',
+      asunto: item['asunto'] as String? ?? '',
+      mensaje: item['mensaje'] as String? ?? '',
+      creadaEn: item['creadaEn'] as String? ?? '',
     )).toList();
   }
 
@@ -460,10 +608,12 @@ class ApiClient {
       direccion: data['direccion'] as String?,
       pendingReservation: pendingReservation,
       cobroProtegido: data['cobroProtegido'] == true,
+      clienteId: data['clienteId'] as String?,
+      repartidorId: data['repartidorId'] as String?,
       items: items is List ? items.whereType<Map<String, dynamic>>().map((item) => OrderItem(
         nombre: item['nombre'] as String? ?? 'Producto',
         cantidad: item['cantidad'] as int? ?? 0,
-        precioCentavos: item['precioCentavos'] as String? ?? '0',
+        precioCentavos: item['precioCentavos'] as String? ?? '',
       )).toList() : const [],
       historial: historial is List ? historial.whereType<Map<String, dynamic>>()
         .map((entry) => historyLabel(entry['accion'] as String? ?? '', entry['motivo'] as String? ?? '')).toList() : const [],

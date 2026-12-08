@@ -168,7 +168,7 @@ void main() {
     final line = cart.items.single;
     // El servidor entrega `precioCentavos`; el precio decimal del catálogo no aplica aquí.
     expect(line.precioCentavos, '160');
-    expect(ApiClient.money(line.precioCentavos), 'USD 1.60');
+    expect(ApiClient.money(line.precioCentavos!), 'USD 1.60');
     expect(ApiClient.money(cart.subtotalCentavos), 'USD 3.20');
   });
 
@@ -211,6 +211,85 @@ void main() {
     final order = await ApiClient(baseUrl: base, transport: transport)
       .checkout(clave: 'clave', modalidad: 'domicilio', direccion: 'Calle 1');
     expect(order.pendingReservation, isTrue);
+  });
+
+  test('la recuperación de contraseña usa las rutas y cuerpos del contrato', () async {
+    final transport = FakeTransport([
+      json(202, {'mensaje': 'Si la cuenta existe, recibirás un mensaje de recuperación.'}),
+      json(200, {'mensaje': 'Contraseña actualizada. Vuelve a iniciar sesión.'}),
+    ]);
+    final api = ApiClient(baseUrl: base, transport: transport);
+    await api.requestPasswordRecovery('cliente@example.com');
+    await api.confirmPasswordRecovery(
+        correo: 'cliente@example.com', codigo: '123456', contrasena: 'clave-nueva-01');
+
+    final request = transport.calls[0];
+    expect(request.method, 'POST');
+    expect(request.url.path, '/api/auth/password-recovery/request');
+    expect(jsonDecode(request.body!), {'correo': 'cliente@example.com'});
+    // La recuperación no crea sesión ni envía cookies guardadas.
+    expect(request.headers.containsKey('cookie'), isFalse);
+    expect(request.headers.containsKey('x-csrf-token'), isFalse);
+
+    final confirm = transport.calls[1];
+    expect(confirm.method, 'POST');
+    expect(confirm.url.path, '/api/auth/password-recovery/confirm');
+    expect(jsonDecode(confirm.body!), {
+      'correo': 'cliente@example.com', 'codigo': '123456', 'contrasena': 'clave-nueva-01',
+    });
+    expect(api.hasSession, isFalse);
+  });
+
+  test('la verificación de correo usa las rutas del contrato y exige estado booleano', () async {
+    final transport = FakeTransport([
+      json(200, {'usuario': {'id': '7', 'rol': 'cliente'}}, cookies: loginCookies),
+      json(200, {'verificado': false}),
+      json(202, {'mensaje': 'Si tu correo requiere verificación, recibirás un mensaje.'}),
+      json(200, {'mensaje': 'Correo verificado.'}),
+      json(200, {'verificado': 'sí'}),
+    ]);
+    final api = ApiClient(baseUrl: base, transport: transport);
+    await api.login('cliente@example.com', 'secreto123');
+    expect(await api.verificationStatus(), isFalse);
+
+    final status = transport.calls[1];
+    expect(status.method, 'GET');
+    expect(status.url.path, '/api/auth/email-verifications/status');
+    expect(status.body, isNull);
+    // Ruta autenticada: la cookie de sesión viaja sin exponer su valor.
+    expect(status.headers['cookie'], contains('bm_access=access-value'));
+
+    await api.requestEmailVerification();
+    final resend = transport.calls[2];
+    expect(resend.method, 'POST');
+    expect(resend.url.path, '/api/auth/email-verifications/resend');
+    expect(resend.body, isNull);
+    expect(resend.headers['x-csrf-token'], 'csrf-value');
+    expect(resend.headers['origin'], 'basicmarket://movil');
+
+    await api.confirmEmailVerification('123456');
+    final confirm = transport.calls[3];
+    expect(confirm.method, 'POST');
+    expect(confirm.url.path, '/api/auth/email-verifications/confirm');
+    expect(jsonDecode(confirm.body!), {'codigo': '123456'});
+    expect(confirm.headers['x-csrf-token'], 'csrf-value');
+
+    await expectLater(api.verificationStatus(), throwsA(isA<ApiException>()));
+  });
+
+  test('la recuperación rechaza respuestas fuera del contrato sin simular éxito', () async {
+    final transport = FakeTransport([
+      json(200, {'mensaje': 'texto inesperado'}),
+      json(202, {'mensaje': 'texto inesperado'}),
+      json(400, {'error': 'Código inválido o vencido.'}),
+    ]);
+    final api = ApiClient(baseUrl: base, transport: transport);
+    await expectLater(api.requestPasswordRecovery('cliente@example.com'),
+        throwsA(isA<ApiException>().having((e) => e.status, 'estado', 200)));
+    await expectLater(api.requestEmailVerification(),
+        throwsA(isA<ApiException>().having((e) => e.status, 'estado', 202)));
+    await expectLater(api.confirmEmailVerification('000000'),
+        throwsA(isA<ApiException>().having((e) => e.message, 'mensaje', 'Código inválido o vencido.')));
   });
 
   group('diagnóstico local de la app', () {

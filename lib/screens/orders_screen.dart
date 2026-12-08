@@ -2,6 +2,30 @@ import 'package:material_ui/material_ui.dart';
 
 import '../api_client.dart';
 import '../theme.dart';
+import '../widgets/event_display.dart';
+
+String _orderId(String id) => id.isEmpty ? 'No disponible' : id;
+String _delivery(String value) => switch (value) {
+  'retiro' => 'Retiro en tienda',
+  'domicilio' => 'Domicilio',
+  _ => 'No disponible',
+};
+String _orderState(String value) => orderStates[value] ?? 'Estado no disponible';
+String _date(String value) => displayEventDate(value);
+
+class _StateChip extends StatelessWidget {
+  const _StateChip(this.state);
+  final String state;
+
+  @override
+  Widget build(BuildContext context) => Chip(
+    avatar: Icon(orderEventIcon(state), color: brandPrimary, size: 19),
+    label: Text('Estado: ${_orderState(state)}'),
+    backgroundColor: brandBackground,
+    side: const BorderSide(color: brandBorder),
+    labelStyle: const TextStyle(color: brandPrimary, fontWeight: FontWeight.w600),
+  );
+}
 
 /// Historial del cliente autenticado. Solo muestra sus pedidos; el servidor
 /// vuelve a comprobar la propiedad en cada consulta.
@@ -47,30 +71,44 @@ class _OrdersScreenState extends State<OrdersScreen> {
       final order = await widget.api.order(summary.id);
       if (!mounted) return;
       await showDialog<void>(context: context, builder: (context) => AlertDialog(
-        title: Text('Pedido ${order.id.substring(0, 8)}'),
+        title: Text('Pedido ${shortEventId(order.id)}'),
         content: SingleChildScrollView(child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Text('Estado: ${stateLabel(order.estado)}'),
-          Text('Entrega: ${order.modalidad == 'retiro' ? 'Retiro en tienda' : 'Domicilio'}'),
-          if (order.direccion != null) Text('Dirección: ${order.direccion}'),
+          ExpansionTile(title: const Text('Referencia completa'), children: [
+            SelectableText(_orderId(order.id)),
+          ]),
+          const Text('Seguimiento', style: TextStyle(fontWeight: FontWeight.w700)),
+          _StateChip(order.estado),
+          const Text('Estado actual informado por la tienda.', style: TextStyle(color: brandSecondary)),
+          if (order.historial.isNotEmpty) ...[
+            const SizedBox(height: 8),
+            const Text('Actualizaciones registradas', style: TextStyle(fontWeight: FontWeight.w700)),
+            for (final entry in order.historial)
+              Padding(padding: const EdgeInsets.only(top: 8), child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                const Icon(Icons.radio_button_checked, size: 18, color: brandSecondary),
+                const SizedBox(width: 8),
+                Expanded(child: Text(entry, style: const TextStyle(color: brandSecondary))),
+              ])),
+          ],
+          const SizedBox(height: 12),
+          const Text('Entrega y total', style: TextStyle(fontWeight: FontWeight.w700)),
+          Text('Fecha: ${_date(order.creadoEn)}'),
+          Text('Entrega: ${_delivery(order.modalidad)}'),
+          if (order.direccion != null && order.direccion!.isNotEmpty) const Text('Dirección de entrega registrada'),
           Text('Total: ${ApiClient.money(order.totalCentavos)}'),
           PaymentStatus(api: widget.api, orderId: order.id, totalCentavos: order.totalCentavos),
           const SizedBox(height: 8),
+          const Text('Productos', style: TextStyle(fontWeight: FontWeight.w700)),
           for (final item in order.items) Text('${item.cantidad} × ${item.nombre} — ${ApiClient.money(item.precioCentavos)}'),
           if (order.pendingReservation) const Padding(
             padding: EdgeInsets.only(top: 8),
             child: Text('La reserva de inventario está pendiente de confirmación por la tienda.',
-              style: TextStyle(color: Color(0xFF8A6D00), fontWeight: FontWeight.w600)),
+              style: TextStyle(color: brandSecondary, fontWeight: FontWeight.w600)),
           ),
           if (order.cobroProtegido) const Padding(
             padding: EdgeInsets.only(top: 8),
             child: Text('Este pedido ya tiene un cobro registrado y no se puede cancelar.',
-              style: TextStyle(color: Color(0xFF8A6D00), fontWeight: FontWeight.w600)),
+              style: TextStyle(color: brandSecondary, fontWeight: FontWeight.w600)),
           ),
-          if (order.historial.isNotEmpty) ...[
-            const SizedBox(height: 8),
-            const Text('Historial', style: TextStyle(fontWeight: FontWeight.w700)),
-            for (final entry in order.historial) Text(entry, style: const TextStyle(fontSize: 13, color: brandSecondary)),
-          ],
         ])),
         actions: [
           if (!order.cobroProtegido && ['pendiente_confirmacion', 'confirmado'].contains(order.estado))
@@ -90,7 +128,9 @@ class _OrdersScreenState extends State<OrdersScreen> {
                     if (context.mounted) Navigator.pop(context);
                   } on ApiException catch (error) {
                     if (context.mounted) {
-                      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(error.message)));
+                      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(
+                        '${error.message} No pudimos confirmar la cancelación. Actualiza el pedido antes de volver a intentarlo.',
+                      )));
                     }
                   }
                 }
@@ -120,22 +160,30 @@ class _OrdersScreenState extends State<OrdersScreen> {
         onRefresh: _load,
         child: _loading
           ? const Center(child: CircularProgressIndicator())
-          : ListView(padding: const EdgeInsets.all(16), children: [
+          : ListView(physics: const AlwaysScrollableScrollPhysics(), padding: const EdgeInsets.all(16), children: [
               if (_error.isNotEmpty)
                 Container(
                   padding: const EdgeInsets.all(12),
                   margin: const EdgeInsets.only(bottom: 12),
-                  decoration: BoxDecoration(color: const Color(0xFFFDECEA), borderRadius: BorderRadius.circular(8)),
-                  child: Text(_error, style: const TextStyle(color: Color(0xFFB00020), fontWeight: FontWeight.w600)),
+                  child: Semantics(liveRegion: true, child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                    Text(_error, style: const TextStyle(color: brandPrimary, fontWeight: FontWeight.w600)),
+                    TextButton(onPressed: _load, child: const Text('Reintentar')),
+                  ])),
                 ),
               if (!_loading && _orders.isEmpty && _error.isEmpty)
                 const Padding(padding: EdgeInsets.symmetric(vertical: 48),
                   child: Center(child: Text('Todavía no tienes pedidos.'))),
               for (final order in _orders)
-                Card(child: ListTile(
-                  title: Text('Pedido ${order.id.substring(0, 8)}'),
-                  subtitle: Text('${stateLabel(order.estado)} · ${order.modalidad == 'retiro' ? 'Retiro' : 'Domicilio'}'),
-                  trailing: Text(ApiClient.money(order.totalCentavos), style: const TextStyle(fontWeight: FontWeight.w700)),
+                 Card(child: ListTile(
+                   contentPadding: const EdgeInsets.all(16),
+                   title: Text('Pedido ${shortEventId(order.id)}', style: const TextStyle(fontWeight: FontWeight.w700)),
+                   subtitle: Padding(padding: const EdgeInsets.only(top: 8), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                     Text(_date(order.creadoEn)),
+                     Text(_delivery(order.modalidad)),
+                     _StateChip(order.estado),
+                     Text('Total: ${ApiClient.money(order.totalCentavos)}', style: const TextStyle(fontWeight: FontWeight.w700, color: brandPrimary)),
+                     const Text('Ver detalle'),
+                   ])),
                   onTap: _busy ? null : () => _open(order),
                 )),
             ]),

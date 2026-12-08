@@ -4,6 +4,9 @@ import 'api_client.dart';
 import 'screens/catalog_screen.dart';
 import 'screens/login_screen.dart';
 import 'screens/orders_screen.dart';
+import 'screens/caja_screen.dart';
+import 'screens/repartidor_screen.dart';
+import 'screens/notifications_screen.dart';
 import 'theme.dart';
 
 void main() {
@@ -51,8 +54,8 @@ class _GateState extends State<Gate> {
     try {
       final user = await widget.api.session();
       if (!mounted) return;
-      setState(() => _user = user.rol == 'cliente' ? user : null);
-      if (user.rol != 'cliente') await widget.api.logout();
+      setState(() => _user = const {'cliente', 'cajero', 'repartidor'}.contains(user.rol) ? user : null);
+      if (!const {'cliente', 'cajero', 'repartidor'}.contains(user.rol)) await widget.api.logout();
     } catch (_) {
       // Sin sesión previa: se muestra el acceso.
     } finally {
@@ -69,15 +72,26 @@ class _GateState extends State<Gate> {
     if (user == null) {
       return LoginScreen(api: widget.api, onSignedIn: (value) => setState(() => _user = value));
     }
-    return HomeShell(api: widget.api, onSignedOut: () => setState(() => _user = null));
+    if (user.rol == 'cajero') {
+      return CajaScreen(api: widget.api, onSignedOut: () => setState(() => _user = null));
+    }
+    if (user.rol == 'repartidor') {
+      return RepartidorScreen(api: widget.api, onLogout: () => setState(() => _user = null));
+    }
+    return HomeShell(api: widget.api, mostrarVerificacionCorreo: user.rol == 'cliente',
+      onSignedOut: () => setState(() => _user = null));
   }
 }
 
 class HomeShell extends StatefulWidget {
-  const HomeShell({super.key, required this.api, required this.onSignedOut});
+  const HomeShell({super.key, required this.api, required this.onSignedOut, this.mostrarVerificacionCorreo = false});
 
   final ApiClient api;
   final VoidCallback onSignedOut;
+
+  /// Solo el rol cliente puede verificar su correo; cajero, repartidor y
+  /// administrador no ven esta acción.
+  final bool mostrarVerificacionCorreo;
 
   @override
   State<HomeShell> createState() => _HomeShellState();
@@ -94,15 +108,19 @@ class _HomeShellState extends State<HomeShell> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      body: _index == 0
-        ? CatalogScreen(api: widget.api, onLogout: _logout, onOrderCreated: () => setState(() => _index = 1))
-        : OrdersScreen(api: widget.api, onLogout: _logout),
+      body: switch (_index) {
+        0 => CatalogScreen(api: widget.api, onLogout: _logout, onOrderCreated: () => setState(() => _index = 1),
+          mostrarVerificacionCorreo: widget.mostrarVerificacionCorreo),
+        1 => OrdersScreen(api: widget.api, onLogout: _logout),
+        _ => NotificationsScreen(api: widget.api, onLogout: _logout),
+      },
       bottomNavigationBar: NavigationBar(
         selectedIndex: _index,
         onDestinationSelected: (value) => setState(() => _index = value),
         destinations: const [
           NavigationDestination(icon: Icon(Icons.storefront_outlined), selectedIcon: Icon(Icons.storefront), label: 'Catálogo'),
           NavigationDestination(icon: Icon(Icons.receipt_long_outlined), selectedIcon: Icon(Icons.receipt_long), label: 'Mis pedidos'),
+          NavigationDestination(icon: Icon(Icons.notifications_outlined), selectedIcon: Icon(Icons.notifications), label: 'Notificaciones'),
         ],
       ),
     );

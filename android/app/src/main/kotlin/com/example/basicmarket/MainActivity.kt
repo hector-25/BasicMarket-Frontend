@@ -22,6 +22,33 @@ class MainActivity : FlutterActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "basicmarket/operacion_pendiente")
+            .setMethodCallHandler { call, result ->
+                val prefs = getSharedPreferences("operacion_pendiente", MODE_PRIVATE)
+                val uuid = Regex("^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
+                try {
+                    when (call.method) {
+                        "read" -> result.success(prefs.getString("clave", null))
+                        "create" -> {
+                            val key = call.argument<String>("clave")
+                            if (key == null || !uuid.matches(key) || prefs.contains("clave")) {
+                                result.error("blocked", "Existe una operación pendiente o la clave no es válida.", null)
+                            } else if (!prefs.edit().putString("clave", key).commit()) {
+                                result.error("storage", "No se pudo guardar la referencia.", null)
+                            } else result.success(true)
+                        }
+                        "clear" -> {
+                            val key = call.argument<String>("clave")
+                            if (key == null || prefs.getString("clave", null) != key || !prefs.edit().remove("clave").commit()) {
+                                result.error("storage", "No se pudo liberar la referencia.", null)
+                            } else result.success(true)
+                        }
+                        else -> result.notImplemented()
+                    }
+                } catch (_: Exception) {
+                    result.error("storage", "No se pudo acceder a la referencia.", null)
+                }
+            }
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, channelName)
             .setMethodCallHandler { call, result ->
                 if (call.method != "select") {
